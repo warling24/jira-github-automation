@@ -1,0 +1,163 @@
+
+name: Automatizacion Jira
+
+on:
+  push:
+    branches:
+      - '**'
+
+permissions:
+  contents: read
+
+jobs:
+  jira-automation:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Detectar ticket
+        id: detectar
+        shell: bash
+        env:
+          RAMA: ${{ github.ref_name }}
+          MENSAJE: ${{ github.event.head_commit.message }}
+        run: |
+          TEXTO="$RAMA $MENSAJE"
+          if [[ "$TEXTO" =~ (JG-[0-9]+) ]]; then
+            echo "ticket=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+            echo "Ticket encontrado: ${BASH_REMATCH[1]}"
+          else
+            echo "ticket=" >> "$GITHUB_OUTPUT"
+            echo "Sin clave de Jira. No se modifica ningun ticket."
+          fi
+
+      - name: Actualizar Jira
+        if: steps.detectar.outputs.ticket != ''
+        env:
+          JIRA_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          REVIEWER_ID: ${{ secrets.JIRA_REVIEWER_ID }}
+          TICKET: ${{ steps.detectar.outputs.ticket }}
+          BRANCH: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import base64
+          import subprocess
+          import urllib.request
+          import urllib.error
+
+          def env(nombre):
+              valor = os.environ.get(nombre, "")
+              if not valor:
+                  raise RuntimeError("Falta configuracion: " + nombre)
+              return valor
+
+          base = env("JIRA_URL").rstrip("/")
+          email = env("JIRA_EMAIL")
+          token = env("JIRA_TOKEN")
+          reviewer = env("REVIEWER_ID")
+          ticket = env("TICKET")
+          branch = env("BRANCH")
+          sha = env("COMMIT_SHA")
+
+          autor = subprocess.check_output(
+              ["git", "show", "-s", "--format=%an", sha],
+              text=True
+          ).strip()
+
+          mensaje = subprocess.check_output(
+              ["git", "show", "-s", "--format=%B", sha],
+              text=True
+          ).strip()
+
+          enlace = (
+              env("SERVER_URL") + "/" +
+              env("REPOSITORY") + "/commit/" + sha
+          )
+
+          credenciales = base64.b64encode(
+              (email + ":" + token).encode()
+          ).decode()
+
+          def jira(ruta, metodo, datos):
+              url = base + "/rest/api/3/" + ruta
+              cuerpo = json.dumps(datos).encode("utf-8")
+
+              solicitud = urllib.request.Request(
+                  url,
+                  data=cuerpo,
+                  method=metodo,
+                  headers={
+                      "Authorization": "Basic " + credenciales,
+                      "Accept": "application/json",
+                      "Content-Type": "application/json"
+                  }
+              )
+
+              try:
+                  with urllib.request.urlopen(solicitud) as respuesta:
+                      return respuesta.status
+              except urllib.error.HTTPError as error:
+                  print("Error Jira HTTP:", error.code)
+                  print(error.read().decode())
+                  raise
+
+          # 1. Asignar Code Reviewer
+          jira(
+              "issue/" + ticket,
+              "PUT",
+              {
+                  "fields": {
+                      "customfield_10074": [
+                          {"accountId": reviewer}
+                      ]
+                  }
+              }
+          )
+          print("Code Reviewer asignado correctamente")
+
+          # 2. Agregar comentario del commit
+          comentario = (
+              "Autor: " + autor + "\n" +
+              "Rama: " + branch + "\n" +
+              "Mensaje: " + mensaje + "\n" +
+              "Commit: " + enlace
+          )
+
+          jira(
+              "issue/" + ticket + "/comment",
+              "POST",
+              {
+                  "body": {
+                      "type": "doc",
+                      "version": 1,
+                      "content": [{
+                          "type": "paragraph",
+                          "content": [{
+                              "type": "text",
+                              "text": comentario
+                          }]
+                      }]
+                  }
+              }
+          )
+          print("Comentario agregado correctamente")
+
+          # 3. Cambiar estado a Code Review
+          jira(
+              "issue/" + ticket + "/transitions",
+              "POST",
+              {"transition": {"id": "31"}}
+          )
+
+          print("Ticket movido a Code Review")
+          print("Automatizacion completada:", ticket)
+          PY
